@@ -12,6 +12,7 @@ contract SettlementReserve is ERC20 {
         None,
         Observe,
         CollectB,
+        CollectBQuietly,
         DonateB,
         ReturnFalse
     }
@@ -21,6 +22,7 @@ contract SettlementReserve is ERC20 {
     uint256 public observedA;
     uint256 public observedB;
     uint256 public pendingOutputBalance;
+    bytes public callbackFailure;
 
     constructor() ERC20("Settlement reserve", "SR") {
         _mint(msg.sender, 100_000);
@@ -46,6 +48,11 @@ contract SettlementReserve is ERC20 {
             pendingOutputBalance = b.balanceOf(msg.sender);
         }
         if (hook == Hook.CollectB) pool.collectExcess(address(b));
+        if (hook == Hook.CollectBQuietly) {
+            (bool ok, bytes memory reason) = address(pool).call(abi.encodeCall(pool.collectExcess, (address(b))));
+            require(!ok);
+            callbackFailure = reason;
+        }
         if (hook == Hook.DonateB) require(b.transfer(msg.sender, 1));
         return true;
     }
@@ -128,13 +135,32 @@ contract PoolSettlementTest is Test {
         assertEq(a.balanceOf(address(pool)), a.observedA());
     }
 
+    // The token refuses the fee because its callback was refused, so the documented fallback compounds it.
     function testFeeCallbackCannotCollectPendingSwapOutput() public {
         a.watch(local, SettlementReserve.Hook.CollectB);
-        vm.expectRevert(ReentrancyGuard.ReentrancyGuardReentrantCall.selector);
-        pool.swap(address(a), 1_000, 1, block.timestamp);
-        _assertUnchanged();
+        vm.expectCall(address(pool), abi.encodeCall(pool.collectExcess, (address(b))));
+        uint256 out = pool.swap(address(a), 1_000, 1, block.timestamp);
+        _assertOutputReachedOnlyTheTrader(out, 0);
+    }
+
+    function testFeeCallbackThatHidesItsFailureStillCollectsNothing() public {
+        a.watch(local, SettlementReserve.Hook.CollectBQuietly);
+        uint256 out = pool.swap(address(a), 1_000, 1, block.timestamp);
+        assertEq(a.callbackFailure(), abi.encodeWithSelector(ReentrancyGuard.ReentrancyGuardReentrantCall.selector));
+        _assertOutputReachedOnlyTheTrader(out, 5);
+    }
+
+    function _assertOutputReachedOnlyTheTrader(uint256 out, uint256 fee) private view {
+        // floor(990 * 10_000 / 10_990)
+        assertEq(out, 900);
+        (uint256 x, uint256 y) = pool.getReserves();
+        assertEq(x, 11_000 - fee);
+        assertEq(y, 9_100);
+        assertEq(a.balanceOf(address(pool)), x);
+        assertEq(b.balanceOf(address(pool)), y);
+        assertEq(a.balanceOf(local), fee);
         assertEq(b.balanceOf(address(a)), 0);
-        assertEq(b.balanceOf(address(pool)), 10_000);
+        assertEq(b.balanceOf(address(this)), 90_900);
     }
 
     function testExtraBReceivedDuringFeePaymentRevertsEvenWithExistingSurplus() public {
