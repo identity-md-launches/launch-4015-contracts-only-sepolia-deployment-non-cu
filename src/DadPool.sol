@@ -18,6 +18,10 @@ contract DadPool is ERC20, ReentrancyGuard {
     uint256 public constant MINIMUM_LIQUIDITY = 1_000;
     address public constant LOCK = address(0xdead);
     uint256 public constant MAX_RESERVE = type(uint112).max;
+    /// @notice Gas handed to the token for the local fee payment. A refusal within it compounds the fee.
+    uint256 public constant LOCAL_FEE_GAS = 300_000;
+    /// @dev EIP-150 keeps 1/64 of the remaining gas, so the allowance needs 64/63 of itself plus call overhead.
+    uint256 private constant LOCAL_FEE_GAS_FLOOR = LOCAL_FEE_GAS * 64 / 63 + 5_000;
 
     address public immutable factory;
     address public immutable tokenA;
@@ -42,6 +46,7 @@ contract DadPool is ERC20, ReentrancyGuard {
     error InexactTransfer(address token);
     error InvalidShareTransfer();
     error InvariantViolation();
+    error InsufficientGas();
 
     event Sync(uint256 reserveA, uint256 reserveB);
     event LiquidityAdded(address indexed provider, uint256 amountA, uint256 amountB, uint256 shares);
@@ -124,6 +129,8 @@ contract DadPool is ERC20, ReentrancyGuard {
     }
 
     /// @notice Burn the caller's shares. In a very skewed pool one leg may round to zero.
+    /// @dev The pool must be debited exactly what it owes. The caller's own balance only has to gain the
+    /// stated minimum, so a reserve that starts charging on delivery cannot lock holders into the pool.
     function removeLiquidity(uint256 shares, uint256 minA, uint256 minB, uint256 deadline)
         external
         nonReentrant
@@ -144,8 +151,8 @@ contract DadPool is ERC20, ReentrancyGuard {
         _setReserves(a - amountA, b - amountB);
         emit LiquidityRemoved(msg.sender, amountA, amountB, shares);
 
-        if (amountA != 0) _push(IERC20(tokenA), msg.sender, amountA);
-        if (amountB != 0) _push(IERC20(tokenB), msg.sender, amountB);
+        if (amountA != 0) _redeem(IERC20(tokenA), amountA, minA);
+        if (amountB != 0) _redeem(IERC20(tokenB), amountB, minB);
         _checkBacking(excessA, excessB);
     }
 
@@ -163,6 +170,7 @@ contract DadPool is ERC20, ReentrancyGuard {
     }
 
     /// @notice Without a recipient all fees compound. Otherwise half, rounded down, is paid in tokenIn.
+    /// @dev A local payment the token refuses stays in the tokenIn reserve, so it cannot stop trading.
     function swap(address tokenIn, uint256 amountIn, uint256 minOut, uint256 deadline)
         external
         nonReentrant
@@ -176,10 +184,15 @@ contract DadPool is ERC20, ReentrancyGuard {
         (uint256 excessA, uint256 excessB) = _excess();
 
         _applySwap(aIn, amountIn - recipientFee, amountOut);
-        emit Swap(msg.sender, tokenIn, amountIn, amountOut, recipientFee);
 
         _pull(IERC20(tokenIn), amountIn);
-        if (recipientFee != 0) _push(IERC20(tokenIn), feeRecipient, recipientFee);
+        if (recipientFee != 0 && !_payLocalFee(IERC20(tokenIn), recipientFee)) {
+            // The refused share is already held by the pool. Recording it only raises the reserve and k.
+            (uint256 a, uint256 b) = getReserves();
+            _setReserves(aIn ? a + recipientFee : a, aIn ? b : b + recipientFee);
+            recipientFee = 0;
+        }
+        emit Swap(msg.sender, tokenIn, amountIn, amountOut, recipientFee);
         _push(IERC20(aIn ? tokenB : tokenA), msg.sender, amountOut);
         _checkBacking(excessA, excessB);
     }
@@ -226,6 +239,28 @@ contract DadPool is ERC20, ReentrancyGuard {
         if (token.balanceOf(address(this)) + amount != beforePool || token.balanceOf(to) != beforeUser + amount) {
             revert InexactTransfer(address(token));
         }
+    }
+
+    /// @dev Exit leg. Only the pool-side debit protects the accounting, so only that must be exact.
+    function _redeem(IERC20 token, uint256 amount, uint256 minReceived) private {
+        uint256 beforePool = token.balanceOf(address(this));
+        uint256 beforeUser = token.balanceOf(msg.sender);
+        token.safeTransfer(msg.sender, amount);
+        if (token.balanceOf(address(this)) + amount != beforePool) revert InexactTransfer(address(token));
+        if (token.balanceOf(msg.sender) < beforeUser + minReceived) revert Slippage();
+    }
+
+    /// @dev Returns true when the pool was debited exactly `amount`, false when the token moved nothing.
+    /// The token always gets the full fixed allowance, so the gas a trader sends cannot decide the outcome:
+    /// a call too short to forward it reverts instead of skipping the payment.
+    function _payLocalFee(IERC20 token, uint256 amount) private returns (bool paid) {
+        uint256 beforePool = token.balanceOf(address(this));
+        if (gasleft() < LOCAL_FEE_GAS_FLOOR) revert InsufficientGas();
+        (bool ok,) = address(token).call{gas: LOCAL_FEE_GAS}(abi.encodeCall(IERC20.transfer, (feeRecipient, amount)));
+        uint256 afterPool = token.balanceOf(address(this));
+        if (ok && afterPool + amount == beforePool) return true;
+        if (afterPool == beforePool) return false;
+        revert InexactTransfer(address(token));
     }
 
     function _excess() private view returns (uint256 a, uint256 b) {

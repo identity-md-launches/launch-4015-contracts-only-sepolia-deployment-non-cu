@@ -140,9 +140,12 @@ contract TokenBehaviorTest is Test {
         _seed();
         vm.expectRevert(failure);
         pool.removeLiquidity(1 ether, 1, 1, block.timestamp);
+        // The trader's own output and a holder's redemption still bubble a token refusal.
         odd.configure(Fault.None, Fault.Blocked);
         vm.expectRevert(UnusualToken.Blocked.selector);
-        pool.swap(address(odd), 1 ether, 1, block.timestamp);
+        pool.swap(address(good), 1 ether, 1, block.timestamp);
+        vm.expectRevert(UnusualToken.Blocked.selector);
+        pool.removeLiquidity(1 ether, 1, 1, block.timestamp);
         _unchanged(10 ether);
     }
 
@@ -155,7 +158,7 @@ contract TokenBehaviorTest is Test {
         }
     }
 
-    function testNoOpTaxAndSurchargeRevertOnSwapInputOutputFeeAndExit() public {
+    function testNoOpTaxAndSurchargeRevertOnSwapInputAndOutput() public {
         _seed();
         for (uint256 i = uint256(Fault.NoMovement); i <= uint256(Fault.Surcharge); ++i) {
             odd.configure(Fault(i), Fault.None);
@@ -164,11 +167,84 @@ contract TokenBehaviorTest is Test {
             odd.configure(Fault.None, Fault(i));
             _expectDeltaError();
             pool.swap(address(good), 1 ether, 1, block.timestamp);
-            _expectDeltaError();
-            pool.swap(address(odd), 1 ether, 1, block.timestamp);
-            _expectDeltaError();
-            pool.removeLiquidity(1 ether, 1, 1, block.timestamp);
             _unchanged(10 ether);
+        }
+    }
+
+    /// The pool-side debit is what backs the remaining shares, so it stays exact on the way out.
+    function testExitRequiresExactPoolDebit() public {
+        _seed();
+        odd.configure(Fault.None, Fault.NoMovement);
+        _expectDeltaError();
+        pool.removeLiquidity(1 ether, 0, 0, block.timestamp);
+        odd.configure(Fault.None, Fault.Surcharge);
+        _expectDeltaError();
+        pool.removeLiquidity(1 ether, 0, 0, block.timestamp);
+        _unchanged(10 ether);
+    }
+
+    /// A charge on what the holder receives is theirs to accept through the minimum. It never locks them in.
+    function testExitComparesHolderCreditWithMinimum() public {
+        _seed();
+        odd.configure(Fault.None, Fault.Tax);
+        vm.expectRevert(DadPool.Slippage.selector);
+        pool.removeLiquidity(1 ether, 1 ether, 1 ether, block.timestamp);
+        _unchanged(10 ether);
+
+        uint256 goodBefore = good.balanceOf(address(this));
+        uint256 oddBefore = odd.balanceOf(address(this));
+        (uint256 outA, uint256 outB) = pool.removeLiquidity(1 ether, 1 ether, 1 ether - 1, block.timestamp);
+        assertEq(outA, 1 ether);
+        assertEq(outB, 1 ether);
+        assertEq(good.balanceOf(address(this)), goodBefore + 1 ether);
+        assertEq(odd.balanceOf(address(this)), oddBefore + 1 ether - 1);
+        (uint256 ra, uint256 rb) = pool.getReserves();
+        assertEq(ra, 9 ether);
+        assertEq(rb, 9 ether);
+        assertEq(good.balanceOf(address(pool)), ra);
+        assertEq(odd.balanceOf(address(pool)), rb);
+        assertEq(pool.totalSupply(), 9 ether);
+    }
+
+    /// The local payment is judged by the pool's own balance: paid exactly, kept entirely, or reverted.
+    function testLocalFeeLegIsPaidKeptOrReverted() public {
+        _seed();
+        uint256 fee = 0.005 ether;
+
+        odd.configure(Fault.None, Fault.Surcharge);
+        _expectDeltaError();
+        pool.swap(address(odd), 1 ether, 1, block.timestamp);
+        _unchanged(10 ether);
+
+        // Refused, reported false after moving nothing, or silently skipped: the share stays with LPs.
+        Fault[3] memory kept = [Fault.Blocked, Fault.NoMovement, Fault.ReenterSwap];
+        uint256 reserve = 10 ether;
+        for (uint256 i; i < kept.length; ++i) {
+            odd.configure(Fault.None, kept[i]);
+            uint256 quote = pool.quoteOut(address(odd), 1 ether);
+            vm.expectEmit(true, true, false, true, address(pool));
+            emit DadPool.Swap(address(this), address(odd), 1 ether, quote, 0);
+            assertEq(pool.swap(address(odd), 1 ether, quote, block.timestamp), quote);
+            reserve += 1 ether;
+            (, uint256 rb) = pool.getReserves();
+            assertEq(rb, reserve);
+            assertEq(odd.balanceOf(address(pool)), rb);
+            assertEq(odd.balanceOf(recipient), 0);
+        }
+
+        // Delivered: no return data, a false return after moving, or a charge on the recipient's side.
+        Fault[4] memory delivered = [Fault.None, Fault.NoReturn, Fault.FalseReturn, Fault.Tax];
+        uint256 paid;
+        for (uint256 i; i < delivered.length; ++i) {
+            odd.configure(Fault.None, delivered[i]);
+            pool.swap(address(odd), 1 ether, 1, block.timestamp);
+            reserve += 1 ether - fee;
+            paid += delivered[i] == Fault.Tax ? fee - 1 : fee;
+            (uint256 ra, uint256 rb) = pool.getReserves();
+            assertEq(rb, reserve);
+            assertEq(odd.balanceOf(address(pool)), rb);
+            assertEq(good.balanceOf(address(pool)), ra);
+            assertEq(odd.balanceOf(recipient), paid);
         }
     }
 

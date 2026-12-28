@@ -35,7 +35,7 @@ function createPool(
 - Provide nonempty directory labels. `listings(pool)` returns the creator, name and symbol. Every LP token has the fixed ERC-20 identity **D@D Liquidity Share** (`DLP`, 18 decimals). The pool exposes `factory`, `tokenA`, `tokenB`, `swapFeeBps`, `feeRecipient` and `dadDidHash` as immutables.
 - Index the `PoolCreated` event by pool, DID digest or creator. `allPoolsLength()`, `allPools(i)` and `isPool(pool)` support discovery. Pairs, labels and DID hashes can repeat. The CREATE2 salt is `keccak256(abi.encode(creator, creatorPoolCount[creator]))` using the count immediately before creation. Other creators cannot move the predicted address. Each creation deploys the complete pool bytecode.
 
-**Identity check** — a hash records a claim. Anyone can submit it. The organization should publish the chain ID, verified factory, exact pool address, token order and fee policy via its authenticated DID channel. Clients must match that publication, the registry record and immutable fields. Treat directory labels as untrusted text. The creator and fee recipient have no management rights. A change to economic policy requires a new pool and voluntary migration.
+**Identity check** — a hash records a claim. Anyone can submit it, so `isPool`, `dadDidHash`, the directory labels and the indexed `PoolCreated` fields do not authenticate a pool. A look-alike registered under another organization's DID differs only in its address and `listings(pool).creator`. The organization should publish the chain ID, verified factory, exact pool address, token order and fee policy via its authenticated DID channel. Clients must match that publication, the registry record and immutable fields. Treat directory labels as untrusted text. The creator and fee recipient have no management rights. A change to economic policy requires a new pool and voluntary migration.
 
 ## Liquidity and trades
 
@@ -46,9 +46,9 @@ Amounts use each token's smallest unit. A 6-decimal and an 18-decimal token ther
 | `getReserves()` | Returns accounted A and B in creation order. |
 | `previewAddLiquidity(maxA, maxB)` | Returns the exact A, B and newly issued user shares at the present state. |
 | `addLiquidity(maxA, maxB, minShares, deadline)` | Pulls only required amounts from the caller and mints to the caller. Returns shares. |
-| `removeLiquidity(shares, minA, minB, deadline)` | Burns the caller's own shares and returns both pro rata amounts directly to the caller. |
+| `removeLiquidity(shares, minA, minB, deadline)` | Burns the caller's own shares and sends both pro rata amounts directly to the caller. Returns the amounts the pool paid out. Each minimum is checked against the pro rata amount and against what the caller's balance actually gained. |
 | `quoteOut(tokenIn, amountIn)` | Returns a fee-inclusive quote in the opposite asset. A sub-unit quote can be zero. |
-| `swap(tokenIn, amountIn, minOut, deadline)` | Pulls exact gross input, pays any local share and delivers output to the caller. Zero output reverts. |
+| `swap(tokenIn, amountIn, minOut, deadline)` | Pulls exact gross input, pays any local share the token delivers and sends output to the caller. Zero output reverts. |
 | `collectExcess(token)` | Pays the caller only the excess of that reserve's actual balance over its recorded reserve. |
 
 Approve the pool itself for the exact expected input amounts. Revoke any leftover allowances after partial use. Choose minimums from an independent assessment of acceptable price and a short Unix deadline. The deadline is inclusive. Zero minimums waive the corresponding protection. Prices can change before inclusion, and same-transaction quotes do not protect against price manipulation. Never use spot reserves as a price oracle.
@@ -75,15 +75,36 @@ newX      = x + d - local
 newY      = y - out
 ```
 
-The chosen local split is **50% of the fee** when enabled (`LOCAL_FEE_DIVISOR = 2`), paid immediately in the input token. The remaining fee and rounding compound for LPs. When disabled, the full fee compounds. The registry receives zero. The pool emits `Swap` with exact gross input, output and local payment. `Sync`, `LiquidityAdded`, `LiquidityRemoved` and `ExcessCollected` expose the other accounting changes.
+The chosen local split is **50% of the fee** when enabled (`LOCAL_FEE_DIVISOR = 2`), paid immediately in the input token. The remaining fee and rounding compound for LPs. When disabled, the full fee compounds. The registry receives zero. The pool emits `Swap` with exact gross input, output and the local payment actually made. `Sync`, `LiquidityAdded`, `LiquidityRemoved` and `ExcessCollected` expose the other accounting changes.
 
 Since `newX >= x + effective / 10_000` and output rounds down, `newX * newY >= x * y`. Every swap checks that inequality on the post-payment reserves. The product can decrease on withdrawals.
 
+**Small trades pay no local share.** `local` is rounded down per swap and no remainder is carried, so it is zero for every input below `20_000 / f` raw units: 667 units at 30 bps, 200 at 100 bps, 20,000 at 1 bp. The truncated part stays in the reserve for LPs. This matters only for low-decimal tokens. With a 2-decimal token at 30 bps, trades under 6.67 tokens pay the recipient nothing. A recipient who needs revenue from small trades should not rely on such a pair.
+
+**Local payment delivery** — the recipient is fixed for the life of the pool, so a payment the input token refuses must not stop trading. The pool calls `transfer(feeRecipient, local)` with a fixed allowance of `LOCAL_FEE_GAS = 300_000` gas and judges the result by its own balance.
+
+| Pool balance after the call | Result |
+| --- | --- |
+| Lower by exactly `local` | Paid. `Swap.recipientFee = local`. |
+| Unchanged (the token reverted, ran out of its allowance, or moved nothing) | The share stays in the input reserve for LPs: `newX = x + d`, a second `Sync` is emitted and `Swap.recipientFee = 0`. The trader's output is unchanged. |
+| Anything else | The swap reverts with `InexactTransfer`. |
+
+A refused share is not owed later. There is no ledger and the recipient cannot claim it. Payments resume by themselves once the token accepts the recipient again. A swap that arrives with too little gas to hand the token the whole allowance reverts with `InsufficientGas`, so the gas a trader sends never decides whether the recipient is paid. Swaps with a nonzero local share therefore need a transaction gas limit of roughly 390,000 or more, though they use far less. `eth_estimateGas` returns a limit that passes. A token whose plain transfer costs more than the allowance never pays the recipient. A recipient contract or token hook that burns the allowance adds at most that much gas to each swap.
+
 ### Token assumptions
 
-The pool checks inputs, commits reserve and LP effects before token transfers, and guards all reserve-moving entry points with a shared ReentrancyGuard. SafeERC20 accepts successful no-return tokens and rejects false returns. Every transfer checks the exact debit and credit, including the local payment. Final balance checks cover changes to the other asset during callbacks. Failures revert the whole operation.
+The pool checks inputs, commits reserve and LP effects before token transfers, and guards all reserve-moving entry points with a shared ReentrancyGuard. The one later write is the upward reserve correction for a refused local payment, made under the guard before the output is sent. SafeERC20 accepts successful no-return tokens and rejects false returns. Final balance checks cover changes to the other asset during callbacks. Failures revert the whole operation. What each transfer must satisfy depends on what it protects.
 
-Use stable-balance, honest ERC-20 implementations. Transfer taxes, sender surcharges and inexact deliveries revert. Rebasing, deceptive balance reports, blocklists, transfer pauses and hooks that move additional balances can break trading or withdrawals. A blocked local recipient can prevent swaps paying that recipient. No administrator can bypass a token failure. Assess reserve risk and obtain independent review before entrusting value to any deployment.
+| Transfer | Pool side | Counterparty side |
+| --- | --- | --- |
+| Deposit and swap input | Credited exactly the amount | Debited exactly the amount |
+| Swap output, `collectExcess` | Debited exactly the amount | Credited exactly the amount |
+| `removeLiquidity` legs | Debited exactly the amount | Balance gains at least `minA` / `minB`, else `Slippage` |
+| Local payment | Debited exactly the amount, or nothing | Not checked |
+
+**Exits stay open when a reserve changes.** If a token that was plain at deposit later charges a fee on the delivered amount, deposits and trades of it revert, as the brief requires. Holders can still redeem both reserves. The pool is debited exactly what the burned shares were owed and the holder bears the token's own charge on that leg. Pass minimums below the pro rata amounts to accept the charge, or zero to exit unconditionally. A caller whose balance does not rise on receipt, such as a contract that forwards tokens in a hook, must also pass zero.
+
+Use stable-balance, honest ERC-20 implementations. Transfer taxes, sender surcharges and inexact deliveries revert. Rebasing, deceptive balance reports, blocklists, transfer pauses and hooks that move additional balances can break trading or withdrawals. A token that debits the pool more than it was asked to send, pauses, or blocks the pool or a holder still stops that holder's exit. A blocked or reverting local recipient loses its share for those swaps and does not stop them. No administrator can bypass a token failure. Assess reserve risk and obtain independent review before entrusting value to any deployment.
 
 ## After launch
 
@@ -146,6 +167,7 @@ Publish the confirmed addresses and explorer matches together. No post-launch se
 
 - `Factory.t.sol` covers identity, concurrent registrations, duplicate pairs, invalid configuration, isolation and missing privileged selectors.
 - `Liquidity.t.sol` and `Swap.t.sol` cover supply, pro rata rounding, transferable claims, deadlines, slippage, bounds, excess assets, both fee paths and fuzzed accounting.
-- `TokenBehavior.t.sol` exercises failed and empty returns, taxes, extra debits, cross-token drift, callbacks, rollback and reentrancy.
+- `TokenBehavior.t.sol` exercises failed and empty returns, taxes, extra debits, cross-token drift, callbacks, rollback and reentrancy on every transfer leg, including each outcome of the local payment and of an exit.
+- `Resilience.t.sol` covers a reserve that starts charging on delivery after deposits (both holders exit, deposits and trades stay rejected, fuzzed partial exits stay backed), a refused local payment (compounds, product never falls, payments resume), a gas-limit sweep showing a short call reverts and never skips the payment, and the rounding threshold of the local share.
 - `PoolInvariant.t.sol` maintains a separate four-user ledger and runs both fee policies for 128 sequences of 64 actions each. It checks every swap product, all claims including the lock, exact token conservation, attempted privileged calls and full exit after each sequence. Unexpected handler reverts fail the run.
 - `Deployment.t.sol` rehearses both launch paths and wrong-chain and configuration failures. Tests use local state and simulated actors. Independent auditing and live verification remain separate steps.
