@@ -3,6 +3,14 @@ pragma solidity ^0.8.24;
 
 import {PoolFixture, DadPool, DadPoolFactory} from "./PoolFixture.sol";
 
+// Keep expected constructor reverts inside a normal external call. A dynamically linked
+// deployment in the test itself can exit the test at its first expected revert.
+contract StandalonePoolDeployer {
+    function deploy(address a, address b, uint16 fee, address recipient, bytes32 did) external {
+        new DadPool(a, b, fee, recipient, did);
+    }
+}
+
 contract FactoryTest is PoolFixture {
     function testPermissionlessRegistrationAndFixedReceiptIdentity() public {
         assertEq(factory.symbol(), "DPFL");
@@ -92,10 +100,28 @@ contract FactoryTest is PoolFixture {
         assertEq(factory.allPoolsLength(), 1);
     }
 
-    function testInvalidFeeDestinationsAndCap() public {
-        address predicted = vm.computeCreateAddress(address(this), vm.getNonce(address(this)));
+    function testStandalonePoolEnforcesPairAndFeeWithoutRegistry() public {
+        StandalonePoolDeployer deployer = new StandalonePoolDeployer();
+        address predicted = vm.computeCreateAddress(address(deployer), vm.getNonce(address(deployer)));
+        vm.expectRevert(DadPool.InvalidPair.selector);
+        deployer.deploy(address(0), address(b), 30, treasury, DID);
+        vm.expectRevert(DadPool.InvalidPair.selector);
+        deployer.deploy(address(a), address(0), 30, treasury, DID);
+        vm.expectRevert(DadPool.InvalidPair.selector);
+        deployer.deploy(predicted, address(b), 30, treasury, DID);
+        vm.expectRevert(DadPool.InvalidPair.selector);
+        deployer.deploy(address(a), predicted, 30, treasury, DID);
+        vm.expectRevert(DadPool.FeeTooHigh.selector);
+        deployer.deploy(address(a), address(b), 101, treasury, DID);
         vm.expectRevert(DadPool.InvalidFeeRecipient.selector);
-        new DadPool(address(a), address(b), 1, predicted, DID);
+        deployer.deploy(address(a), address(b), 30, address(b), DID);
+    }
+
+    function testInvalidFeeDestinationsAndCap() public {
+        StandalonePoolDeployer deployer = new StandalonePoolDeployer();
+        address predicted = vm.computeCreateAddress(address(deployer), vm.getNonce(address(deployer)));
+        vm.expectRevert(DadPool.InvalidFeeRecipient.selector);
+        deployer.deploy(address(a), address(b), 1, predicted, DID);
         vm.expectRevert(DadPool.InvalidFeeRecipient.selector);
         _create(1, address(factory));
         vm.expectRevert(DadPool.InvalidFeeRecipient.selector);
