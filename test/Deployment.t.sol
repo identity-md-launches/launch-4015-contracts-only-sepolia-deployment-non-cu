@@ -57,4 +57,33 @@ contract DeploymentTest is Test {
         vm.expectRevert("Sepolia only");
         script.run(operator, DID, 30);
     }
+
+    function testSmokeVerificationRejectsWrongChainOperatorAndDid() public {
+        DeploySepolia.Deployment memory d = script.run(operator, DID, 100);
+        vm.expectRevert(abi.encodeWithSelector(DeploySepolia.SmokeCheckFailed.selector, bytes32("registration")));
+        script.checkSmoke(d, address(this), DID, 100);
+        vm.expectRevert(abi.encodeWithSelector(DeploySepolia.SmokeCheckFailed.selector, bytes32("configuration")));
+        script.checkSmoke(d, operator, keccak256("did:web:elsewhere.example"), 100);
+        vm.chainId(1);
+        vm.expectRevert("Sepolia only");
+        script.checkSmoke(d, operator, DID, 100);
+    }
+
+    function testSmokeVerificationDetectsOneUnitOfUnusedApprovalOrExcess() public {
+        DeploySepolia.Deployment memory d = script.run(operator, DID, 1);
+        vm.prank(operator);
+        d.b.approve(address(d.pool), 1);
+        vm.expectRevert(abi.encodeWithSelector(DeploySepolia.SmokeCheckFailed.selector, bytes32("allowances")));
+        script.checkSmoke(d, operator, DID, 1);
+
+        vm.startPrank(operator);
+        d.b.approve(address(d.pool), 0);
+        d.a.transfer(address(d.pool), 1);
+        vm.stopPrank();
+        vm.expectRevert(abi.encodeWithSelector(DeploySepolia.SmokeCheckFailed.selector, bytes32("balances")));
+        script.checkSmoke(d, operator, DID, 1);
+        vm.prank(operator);
+        assertEq(d.pool.collectExcess(address(d.a)), 1);
+        script.checkSmoke(d, operator, DID, 1);
+    }
 }
